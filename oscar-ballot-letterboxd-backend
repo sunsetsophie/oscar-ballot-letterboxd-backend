@@ -1,0 +1,89 @@
+"""
+Oscar Ballot + Letterboxd Matcher API
+Run:
+  uvicorn main:app --reload
+"""
+
+from fastapi import FastAPI, UploadFile, Form
+from fastapi.middleware.cors import CORSMiddleware
+import pdfplumber
+import requests
+from bs4 import BeautifulSoup
+import re
+import tempfile
+
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def normalize_title(title: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", title.lower())
+
+
+def extract_titles_from_pdf(file_path: str) -> set[str]:
+    titles = set()
+    with pdfplumber.open(file_path) as pdf:
+        for page in pdf.pages:
+            text = page.extract_text() or ""
+            for line in text.splitlines():
+                line = line.strip()
+                if len(line) > 2 and line.istitle():
+                    titles.add(line)
+    return titles
+
+
+def scrape_letterboxd_ratings(username: str) -> dict[str, float]:
+    ratings = {}
+    page = 1
+
+    while True:
+        url = f"https://letterboxd.com/{username}/films/ratings/page/{page}/"
+        response = requests.get(url)
+        if response.status_code != 200:
+            break
+
+        soup = BeautifulSoup(response.text, "html.parser")
+        posters = soup.select(".poster-container")
+        if not posters:
+            break
+
+        for poster in posters:
+            title = poster.img["alt"]
+            rating_tag = poster.select_one(".rating")
+            if rating_tag:
+                stars = rating_tag["class"][-1]
+                rating = float(stars.replace("rated-", "")) / 2
+                ratings[normalize_title(title)] = rating
+
+        page += 1
+
+    return ratings
+
+
+@app.post("/process")
+async def process_ballot(
+    file: UploadFile,
+    username: str = Form(...)
+):
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        tmp.write(await file.read())
+        pdf_path = tmp.name
+
+    ballot_titles = extract_titles_from_pdf(pdf_path)
+    letterboxd_ratings = scrape_letterboxd_ratings(username)
+
+    results = []
+    for title in sorted(ballot_titles):
+        key = normalize_title(title)
+        results.append({
+            "title": title,
+            "rating": letterboxd_ratings.get(key)
+        })
+
+    return {"results": results}
